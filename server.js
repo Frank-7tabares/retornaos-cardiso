@@ -448,10 +448,10 @@ app.post('/api/mysql/returns/bulk', async (req, res) => {
         await conn.query(sql, values);
       }
 
-      // Limpieza inteligente por (Zona, Mes) en Modo Acumulado:
-      // 1) Elimina filas obsoletas del MISMO mes que fueron borradas en el Excel actualizado
-      // 2) Migra/elimina filas antiguas sin mes en el ID (xl-Z08-r2) SOLO de este mismo mes para evitar duplicados
-      // 3) NUNCA toca ni sobrescribe otros meses (ej. subir Diciembre deja Noviembre y Octubre 100% intactos)
+      // Limpieza inteligente por (Zona, Rango de Fechas del Mes) en Modo Acumulado:
+      // 1) Elimina filas obsoletas SOLO dentro del rango de fechas subido (minDate..maxDate) del mismo mes
+      // 2) Migra/elimina filas antiguas sin mes en el ID (xl-Z08-r2) SOLO en ese rango de fechas para evitar duplicados
+      // 3) NUNCA toca días fuera del rango subido (permite restaurar Nov 02-04 sin tocar Nov 05-30 ni Diciembre)
       if (!replaceAll) {
         const effectiveScopes =
           Array.isArray(sheetScopes) && sheetScopes.length > 0
@@ -464,32 +464,48 @@ app.post('/api/mysql/returns/bulk', async (req, res) => {
                     const zId = m[1];
                     const mk = m[2];
                     const ym = `${mk.slice(0, 4)}-${mk.slice(4, 6)}`;
-                    derived.set(`${zId}::${mk}`, { zoneId: zId, monthKey: mk, yearMonth: ym });
+                    const k = `${zId}::${mk}`;
+                    const prev = derived.get(k) || {
+                      zoneId: zId,
+                      monthKey: mk,
+                      yearMonth: ym,
+                      minDate: it.date,
+                      maxDate: it.date,
+                    };
+                    if (it.date && it.date < prev.minDate) prev.minDate = it.date;
+                    if (it.date && it.date > prev.maxDate) prev.maxDate = it.date;
+                    derived.set(k, prev);
                   }
                 }
                 return Array.from(derived.values());
               })();
 
         for (const scope of effectiveScopes) {
-          const { zoneId, monthKey, yearMonth } = scope || {};
+          const { zoneId, monthKey, yearMonth, minDate, maxDate } = scope || {};
           if (!zoneId || !monthKey || !yearMonth) continue;
           const prefixNew = `xl-${zoneId}-${monthKey}-r`;
           const prefixLegacy = `xl-${zoneId}-r`;
-          const newIds = items
-            .filter((it) => it.zoneId === zoneId && String(it.id || '').startsWith(prefixNew))
-            .map((it) => it.id);
-          if (newIds.length === 0) continue;
+          const scopeItems = items.filter(
+            (it) => it.zoneId === zoneId && String(it.id || '').startsWith(prefixNew)
+          );
+          if (scopeItems.length === 0) continue;
+
+          const newIds = scopeItems.map((it) => it.id);
+          const rangeMin =
+            minDate ||
+            scopeItems.reduce((acc, it) => (it.date < acc ? it.date : acc), scopeItems[0].date);
+          const rangeMax =
+            maxDate ||
+            scopeItems.reduce((acc, it) => (it.date > acc ? it.date : acc), scopeItems[0].date);
 
           const notInPlaceholders = newIds.map(() => '?').join(', ');
           await conn.query(
             `DELETE FROM devoluciones_detalle
              WHERE zona_id = ?
-               AND (
-                 id LIKE ?
-                 OR (id LIKE ? AND DATE_FORMAT(fecha_recepcion, '%Y-%m') = ?)
-               )
+               AND fecha_recepcion BETWEEN ? AND ?
+               AND (id LIKE ? OR id LIKE ?)
                AND id NOT IN (${notInPlaceholders})`,
-            [zoneId, `${prefixNew}%`, `${prefixLegacy}%`, yearMonth, ...newIds]
+            [zoneId, rangeMin, rangeMax, `${prefixNew}%`, `${prefixLegacy}%`, ...newIds]
           );
         }
       }

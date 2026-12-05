@@ -374,36 +374,55 @@ function retornaMysqlBridgePlugin(): Plugin {
               sheetScopes.length > 0
                 ? sheetScopes
                 : (() => {
-                    const derived = new Map<string, { zoneId: string; monthKey: string; yearMonth: string }>();
+                    const derived = new Map<
+                      string,
+                      { zoneId: string; monthKey: string; yearMonth: string; minDate: string; maxDate: string }
+                    >();
                     for (const it of items) {
                       const m = String(it.id || '').match(/^xl-(.+)-(\d{6})-r\d+$/);
                       if (m) {
                         const zId = m[1];
                         const mk = m[2];
                         const ym = `${mk.slice(0, 4)}-${mk.slice(4, 6)}`;
-                        derived.set(`${zId}::${mk}`, { zoneId: zId, monthKey: mk, yearMonth: ym });
+                        const k = `${zId}::${mk}`;
+                        const prev = derived.get(k) || {
+                          zoneId: zId,
+                          monthKey: mk,
+                          yearMonth: ym,
+                          minDate: it.date,
+                          maxDate: it.date,
+                        };
+                        if (it.date && it.date < prev.minDate) prev.minDate = it.date;
+                        if (it.date && it.date > prev.maxDate) prev.maxDate = it.date;
+                        derived.set(k, prev);
                       }
                     }
                     return Array.from(derived.values());
                   })();
 
             for (const scope of effectiveScopes) {
-              const { zoneId, monthKey, yearMonth } = scope || {};
+              const { zoneId, monthKey, yearMonth, minDate, maxDate } = scope || {};
               if (!zoneId || !monthKey || !yearMonth) continue;
               const prefixNew = `xl-${zoneId}-${monthKey}-r`;
               const prefixLegacy = `xl-${zoneId}-r`;
-              const newIds = items
-                .filter((it: any) => it.zoneId === zoneId && String(it.id || '').startsWith(prefixNew))
-                .map((it: any) => sqlEscape(it.id));
-              if (newIds.length === 0) continue;
+              const scopeItems = items.filter(
+                (it: any) => it.zoneId === zoneId && String(it.id || '').startsWith(prefixNew)
+              );
+              if (scopeItems.length === 0) continue;
+
+              const newIds = scopeItems.map((it: any) => sqlEscape(it.id));
+              const rangeMin =
+                minDate ||
+                scopeItems.reduce((acc: string, it: any) => (it.date < acc ? it.date : acc), scopeItems[0].date);
+              const rangeMax =
+                maxDate ||
+                scopeItems.reduce((acc: string, it: any) => (it.date > acc ? it.date : acc), scopeItems[0].date);
 
               sqlParts.push(`
                 DELETE FROM devoluciones_detalle
                 WHERE zona_id = ${sqlEscape(zoneId)}
-                  AND (
-                    id LIKE ${sqlEscape(`${prefixNew}%`)}
-                    OR (id LIKE ${sqlEscape(`${prefixLegacy}%`)} AND DATE_FORMAT(fecha_recepcion, '%Y-%m') = ${sqlEscape(yearMonth)})
-                  )
+                  AND fecha_recepcion BETWEEN ${sqlEscape(rangeMin)} AND ${sqlEscape(rangeMax)}
+                  AND (id LIKE ${sqlEscape(`${prefixNew}%`)} OR id LIKE ${sqlEscape(`${prefixLegacy}%`)})
                   AND id NOT IN (${newIds.join(', ')});
               `);
             }

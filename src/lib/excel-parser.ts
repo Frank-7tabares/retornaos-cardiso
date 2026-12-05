@@ -18,6 +18,8 @@ export interface ExcelSheetScope {
   zoneId: string;
   monthKey: string; // YYYYMM (ej. "202612")
   yearMonth: string; // YYYY-MM (ej. "2026-12")
+  minDate: string; // YYYY-MM-DD (primera fecha de esta zona en el Excel)
+  maxDate: string; // YYYY-MM-DD (última fecha de esta zona en el Excel)
 }
 
 export interface ExcelParseSummary {
@@ -499,6 +501,8 @@ export function parseReturnsExcelWorkbook(
         zoneId: zoneInfo.zoneId,
         monthKey: sheetMonthKey,
         yearMonth: sheetYearMonth,
+        minDate: zoneMinDate,
+        maxDate: zoneMaxDate,
       });
       zonesDetected.push({
         zoneId: zoneInfo.zoneId,

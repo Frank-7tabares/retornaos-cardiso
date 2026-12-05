@@ -278,7 +278,17 @@ export function App() {
                 const zId = m[1];
                 const mk = m[2];
                 const ym = `${mk.slice(0, 4)}-${mk.slice(4, 6)}`;
-                derived.set(`${zId}::${mk}`, { zoneId: zId, monthKey: mk, yearMonth: ym });
+                const k = `${zId}::${mk}`;
+                const prev = derived.get(k) || {
+                  zoneId: zId,
+                  monthKey: mk,
+                  yearMonth: ym,
+                  minDate: it.date,
+                  maxDate: it.date,
+                };
+                if (it.date && it.date < prev.minDate) prev.minDate = it.date;
+                if (it.date && it.date > prev.maxDate) prev.maxDate = it.date;
+                derived.set(k, prev);
               }
             }
             return Array.from(derived.values());
@@ -297,18 +307,16 @@ export function App() {
           // Descartar solo filas demo semilla (ret-001..ret-020), preservar registros manuales (ret-17...)
           if (oldId.startsWith('ret-') && oldId.length <= 8) continue;
 
-          // Si pertenece al mismo (zona, mes) que se está subiendo, limpiar obsoletas/legacy sin tocar otros meses
+          // Si pertenece al mismo (zona, rango de fechas subido), limpiar obsoletas/legacy sin tocar otros días ni otros meses
           const isStaleInUploadedScope = effectiveScopes.some((sc) => {
             if (oldItem.zoneId !== sc.zoneId) return false;
+            const d = String(oldItem.date || '');
+            if (!d || (sc.minDate && d < sc.minDate) || (sc.maxDate && d > sc.maxDate)) {
+              return false;
+            }
             const prefixNew = `xl-${sc.zoneId}-${sc.monthKey}-r`;
             const prefixLegacy = `xl-${sc.zoneId}-r`;
-            if (oldId.startsWith(prefixNew) && !newIdsSet.has(oldId)) {
-              return true;
-            }
-            if (
-              oldId.startsWith(prefixLegacy) &&
-              String(oldItem.date || '').slice(0, 7) === sc.yearMonth
-            ) {
+            if ((oldId.startsWith(prefixNew) || oldId.startsWith(prefixLegacy)) && !newIdsSet.has(oldId)) {
               return true;
             }
             return false;
