@@ -262,6 +262,7 @@ function retornaMysqlBridgePlugin(): Plugin {
         if (req.method === 'POST' && req.url === '/api/mysql/returns/bulk') {
           const body = await readBody();
           const items = Array.isArray(body?.items) ? body.items : [];
+          const sheetScopes = Array.isArray(body?.sheetScopes) ? body.sheetScopes : [];
           const clearDemo = body?.clearDemo !== false;
           const replaceAll = Boolean(body?.replaceAll);
 
@@ -275,7 +276,7 @@ function retornaMysqlBridgePlugin(): Plugin {
           if (replaceAll) {
             sqlParts.push('DELETE FROM devoluciones_detalle;');
           } else if (clearDemo) {
-            sqlParts.push("DELETE FROM devoluciones_detalle WHERE id LIKE 'ret-%';");
+            sqlParts.push("DELETE FROM devoluciones_detalle WHERE id LIKE 'ret-%' AND CHAR_LENGTH(id) <= 8;");
           }
 
           const chunkSize = 80;
@@ -366,6 +367,46 @@ function retornaMysqlBridgePlugin(): Plugin {
                 observaciones = VALUES(observaciones),
                 diagnostico_tecnico = VALUES(diagnostico_tecnico);
             `);
+          }
+
+          if (!replaceAll) {
+            const effectiveScopes =
+              sheetScopes.length > 0
+                ? sheetScopes
+                : (() => {
+                    const derived = new Map<string, { zoneId: string; monthKey: string; yearMonth: string }>();
+                    for (const it of items) {
+                      const m = String(it.id || '').match(/^xl-(.+)-(\d{6})-r\d+$/);
+                      if (m) {
+                        const zId = m[1];
+                        const mk = m[2];
+                        const ym = `${mk.slice(0, 4)}-${mk.slice(4, 6)}`;
+                        derived.set(`${zId}::${mk}`, { zoneId: zId, monthKey: mk, yearMonth: ym });
+                      }
+                    }
+                    return Array.from(derived.values());
+                  })();
+
+            for (const scope of effectiveScopes) {
+              const { zoneId, monthKey, yearMonth } = scope || {};
+              if (!zoneId || !monthKey || !yearMonth) continue;
+              const prefixNew = `xl-${zoneId}-${monthKey}-r`;
+              const prefixLegacy = `xl-${zoneId}-r`;
+              const newIds = items
+                .filter((it: any) => it.zoneId === zoneId && String(it.id || '').startsWith(prefixNew))
+                .map((it: any) => sqlEscape(it.id));
+              if (newIds.length === 0) continue;
+
+              sqlParts.push(`
+                DELETE FROM devoluciones_detalle
+                WHERE zona_id = ${sqlEscape(zoneId)}
+                  AND (
+                    id LIKE ${sqlEscape(`${prefixNew}%`)}
+                    OR (id LIKE ${sqlEscape(`${prefixLegacy}%`)} AND DATE_FORMAT(fecha_recepcion, '%Y-%m') = ${sqlEscape(yearMonth)})
+                  )
+                  AND id NOT IN (${newIds.join(', ')});
+              `);
+            }
           }
 
           const bulkRes = runMysqlQuery(sqlParts.join('\n'));

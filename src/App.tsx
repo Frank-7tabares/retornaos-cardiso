@@ -46,6 +46,7 @@ import { Modal } from './components/ui/modal';
 import { ExcelSyncModal } from './components/excel-sync-modal';
 import { ExecutiveReportModal } from './components/executive-report-modal';
 import {
+  ExcelSheetScope,
   parseReturnsExcelWorkbook,
   recalculateZonesFromRows,
 } from './lib/excel-parser';
@@ -166,6 +167,7 @@ export function App() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               items: parsed.items,
+              sheetScopes: parsed.sheetScopes,
               clearDemo: true,
               replaceAll: false,
             }),
@@ -263,21 +265,69 @@ export function App() {
 
   const handleSyncExcelItems = async (
     items: ReturnLineItem[],
-    options: { replaceAll: boolean; fileName: string }
+    options: { replaceAll: boolean; fileName: string; sheetScopes?: ExcelSheetScope[] }
   ): Promise<{ ok: boolean; totalSynced: number; error?: string }> => {
+    const effectiveScopes: ExcelSheetScope[] =
+      options.sheetScopes && options.sheetScopes.length > 0
+        ? options.sheetScopes
+        : (() => {
+            const derived = new Map<string, ExcelSheetScope>();
+            for (const it of items) {
+              const m = String(it.id || '').match(/^xl-(.+)-(\d{6})-r\d+$/);
+              if (m) {
+                const zId = m[1];
+                const mk = m[2];
+                const ym = `${mk.slice(0, 4)}-${mk.slice(4, 6)}`;
+                derived.set(`${zId}::${mk}`, { zoneId: zId, monthKey: mk, yearMonth: ym });
+              }
+            }
+            return Array.from(derived.values());
+          })();
+
     setReturnItems((prev) => {
       let next: ReturnLineItem[];
       if (options.replaceAll) {
         next = items;
       } else {
+        const newIdsSet = new Set(items.map((it) => it.id));
         const map = new Map<string, ReturnLineItem>();
+
         for (const oldItem of prev) {
-          if (!String(oldItem.id).startsWith('ret-')) {
-            map.set(oldItem.id, oldItem);
+          const oldId = String(oldItem.id || '');
+          // Descartar solo filas demo semilla (ret-001..ret-020), preservar registros manuales (ret-17...)
+          if (oldId.startsWith('ret-') && oldId.length <= 8) continue;
+
+          // Si pertenece al mismo (zona, mes) que se está subiendo, limpiar obsoletas/legacy sin tocar otros meses
+          const isStaleInUploadedScope = effectiveScopes.some((sc) => {
+            if (oldItem.zoneId !== sc.zoneId) return false;
+            const prefixNew = `xl-${sc.zoneId}-${sc.monthKey}-r`;
+            const prefixLegacy = `xl-${sc.zoneId}-r`;
+            if (oldId.startsWith(prefixNew) && !newIdsSet.has(oldId)) {
+              return true;
+            }
+            if (
+              oldId.startsWith(prefixLegacy) &&
+              String(oldItem.date || '').slice(0, 7) === sc.yearMonth
+            ) {
+              return true;
+            }
+            return false;
+          });
+
+          if (!isStaleInUploadedScope) {
+            map.set(oldId, oldItem);
           }
         }
+
         for (const newItem of items) {
-          map.set(newItem.id, newItem);
+          const existing = map.get(newItem.id);
+          // Conservar foto de evidencia si ya existía en la misma fila
+          map.set(
+            newItem.id,
+            existing?.evidencePhotoUrl && !newItem.evidencePhotoUrl
+              ? { ...newItem, evidencePhotoUrl: existing.evidencePhotoUrl }
+              : newItem
+          );
         }
         next = Array.from(map.values());
       }
@@ -291,6 +341,7 @@ export function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           items,
+          sheetScopes: effectiveScopes,
           clearDemo: true,
           replaceAll: options.replaceAll,
         }),

@@ -15,6 +15,7 @@ import { Modal } from './ui/modal';
 import { Badge } from './ui/badge';
 import {
   ExcelParseSummary,
+  ExcelSheetScope,
   parseReturnsExcelWorkbook,
 } from '../lib/excel-parser';
 import { formatCOP, formatNumber } from '../lib/utils';
@@ -25,7 +26,7 @@ interface ExcelSyncModalProps {
   onClose: () => void;
   onSyncItems: (
     items: ReturnLineItem[],
-    options: { replaceAll: boolean; fileName: string }
+    options: { replaceAll: boolean; fileName: string; sheetScopes?: ExcelSheetScope[] }
   ) => Promise<{ ok: boolean; totalSynced: number; error?: string }>;
 }
 
@@ -101,6 +102,7 @@ export const ExcelSyncModal: React.FC<ExcelSyncModalProps> = ({
       const res = await onSyncItems(parsedSummary.items, {
         replaceAll,
         fileName: parsedSummary.fileName,
+        sheetScopes: parsedSummary.sheetScopes,
       });
 
       if (res.ok) {
@@ -190,15 +192,20 @@ export const ExcelSyncModal: React.FC<ExcelSyncModalProps> = ({
         {parsedSummary && (
           <div className="space-y-4 rounded-2xl border border-white/15 bg-slate-950/90 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <CheckCircle2 className="h-4 w-4 text-emerald-400" />
                 <span className="text-xs sm:text-sm font-bold text-white">
                   Resumen del Excel Analizado ({parsedSummary.zonesDetected.length}{' '}
                   zonas con devoluciones)
                 </span>
+                {parsedSummary.minDate && parsedSummary.maxDate && (
+                  <span className="rounded-lg border border-sky-500/30 bg-sky-500/15 px-2 py-0.5 font-mono text-[11px] font-bold text-sky-300">
+                    📅 {parsedSummary.minDate} → {parsedSummary.maxDate}
+                  </span>
+                )}
               </div>
               <Badge variant="success" dot>
-                UPSERT Activo (Cero Duplicados)
+                Protección Multi-Mes ({parsedSummary.monthsDetected.join(', ') || 'OK'})
               </Badge>
             </div>
 
@@ -274,6 +281,11 @@ export const ExcelSyncModal: React.FC<ExcelSyncModalProps> = ({
                         {formatCOP(z.totalCOP)}
                       </span>
                     </div>
+                    {z.minDate && z.maxDate && (
+                      <div className="mt-1 text-[10px] font-mono text-sky-300/90">
+                        {z.minDate.slice(5)} → {z.maxDate.slice(5)}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>

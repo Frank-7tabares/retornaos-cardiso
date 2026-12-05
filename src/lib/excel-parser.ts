@@ -14,6 +14,12 @@ import {
   computeReturnRow,
 } from './real-excel-data';
 
+export interface ExcelSheetScope {
+  zoneId: string;
+  monthKey: string; // YYYYMM (ej. "202612")
+  yearMonth: string; // YYYY-MM (ej. "2026-12")
+}
+
 export interface ExcelParseSummary {
   fileName: string;
   totalRowsParsed: number;
@@ -21,6 +27,10 @@ export interface ExcelParseSummary {
   totalCOP: number;
   qualityCOP: number;
   commercialCOP: number;
+  minDate: string;
+  maxDate: string;
+  monthsDetected: string[];
+  sheetScopes: ExcelSheetScope[];
   zonesDetected: Array<{
     zoneId: string;
     zoneName: string;
@@ -28,15 +38,38 @@ export interface ExcelParseSummary {
     rowsCount: number;
     unitsCount: number;
     totalCOP: number;
+    minDate: string;
+    maxDate: string;
+    yearMonth: string;
   }>;
   items: ReturnLineItem[];
 }
 
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === month - 1 &&
+    d.getUTCDate() === day
+  );
+}
+
+function formatISO(year: number, month: number, day: number): string {
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
 /**
- * Convierte un valor de fecha de Excel (serial numérico como 46328 o texto DD/MM/YYYY) a YYYY-MM-DD
+ * Convierte un valor de fecha de Excel (serial numérico como 46328, Date o texto DD/MM/YYYY / DD/MM/YY / YYYY-MM-DD) a YYYY-MM-DD
  */
-export function excelDateToISO(val: unknown, fallback = '2026-11-03'): string {
+export function excelDateToISO(val: unknown, fallback = ''): string {
   if (val === null || val === undefined || val === '') return fallback;
+
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    return val.toISOString().slice(0, 10);
+  }
 
   if (typeof val === 'number' && val > 30000 && val < 75000) {
     const utcDays = Math.floor(val - 25569);
@@ -59,26 +92,63 @@ export function excelDateToISO(val: unknown, fallback = '2026-11-03'): string {
     }
   }
 
-  // Formato DD/MM/YYYY o DD-MM-YYYY (incluso si trae texto extra como "05/11/2026/15/10" o "18/11/2026-20/11")
-  const dmyMatch = str.match(/(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
-  if (dmyMatch) {
-    const day = dmyMatch[1].padStart(2, '0');
-    const month = dmyMatch[2].padStart(2, '0');
-    const year = dmyMatch[3];
-    return `${year}-${month}-${day}`;
-  }
-
-  // Formato YYYY-MM-DD
+  // Formato YYYY-MM-DD o YYYY/MM/DD
   const ymdMatch = str.match(/(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
   if (ymdMatch) {
-    const year = ymdMatch[1];
-    const month = ymdMatch[2].padStart(2, '0');
-    const day = ymdMatch[3].padStart(2, '0');
-    return `${year}-${month}-${day}`;
+    const y = Number(ymdMatch[1]);
+    const m = Number(ymdMatch[2]);
+    const d = Number(ymdMatch[3]);
+    if (isValidCalendarDate(y, m, d)) {
+      return formatISO(y, m, d);
+    }
+  }
+
+  // Formato DD/MM/YYYY o DD-MM-YYYY (o MM/DD/YYYY si el segundo número > 12)
+  const dmy4Match = str.match(/(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
+  if (dmy4Match) {
+    const p1 = Number(dmy4Match[1]);
+    const p2 = Number(dmy4Match[2]);
+    const y = Number(dmy4Match[3]);
+    if (isValidCalendarDate(y, p2, p1)) {
+      return formatISO(y, p2, p1);
+    }
+    if (isValidCalendarDate(y, p1, p2)) {
+      return formatISO(y, p1, p2);
+    }
+  }
+
+  // Formato DD/MM/YY o DD-MM-YY (año de 2 dígitos, ej. "3/12/26")
+  const dmy2Match = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2})$/);
+  if (dmy2Match) {
+    const p1 = Number(dmy2Match[1]);
+    const p2 = Number(dmy2Match[2]);
+    const y = 2000 + Number(dmy2Match[3]);
+    if (isValidCalendarDate(y, p2, p1)) {
+      return formatISO(y, p2, p1);
+    }
+    if (isValidCalendarDate(y, p1, p2)) {
+      return formatISO(y, p1, p2);
+    }
   }
 
   return fallback;
 }
+
+const SPANISH_MONTHS: Record<string, string> = {
+  ENERO: '01',
+  FEBRERO: '02',
+  MARZO: '03',
+  ABRIL: '04',
+  MAYO: '05',
+  JUNIO: '06',
+  JULIO: '07',
+  AGOSTO: '08',
+  SEPTIEMBRE: '09',
+  SETIEMBRE: '09',
+  OCTUBRE: '10',
+  NOVIEMBRE: '11',
+  DICIEMBRE: '12',
+};
 
 /**
  * Identifica a qué zona del sistema corresponde el nombre de una hoja del Excel
@@ -204,11 +274,17 @@ export function parseReturnsExcelWorkbook(
   const wb = XLSX.read(buffer, { type: 'array' });
   const items: ReturnLineItem[] = [];
   const zonesDetected: ExcelParseSummary['zonesDetected'] = [];
+  const sheetScopes: ExcelSheetScope[] = [];
+  const monthsSet = new Set<string>();
 
   let totalUnits = 0;
   let totalCOP = 0;
   let qualityCOP = 0;
   let commercialCOP = 0;
+  let globalMinDate = '';
+  let globalMaxDate = '';
+
+  const fallbackToday = new Date().toISOString().slice(0, 10);
 
   for (const sheetName of wb.SheetNames) {
     const zoneInfo = resolveSheetZone(sheetName);
@@ -222,13 +298,61 @@ export function parseReturnsExcelWorkbook(
       defval: '',
     });
 
-    let lastDate = '2026-11-03';
+    // Pasada 1: Detectar fila de inicio de datos, primera fecha válida y el MES DOMINANTE de esta hoja (YYYY-MM)
+    // Esto garantiza que los IDs incluyan el mes (ej. xl-Z08-202612-r2) y NUNCA sobrescriban filas de meses anteriores
+    let dataStartRow = 2;
+    for (let i = 0; i < Math.min(8, rows.length); i++) {
+      const c0 = String(rows[i]?.[0] ?? '').trim().toUpperCase();
+      const c2 = String(rows[i]?.[2] ?? '').trim().toUpperCase();
+      if (c0 === 'FECHA' || c2 === 'PRODUCTO') {
+        dataStartRow = i + 1;
+        break;
+      }
+    }
+
+    const monthCounts = new Map<string, number>();
+    let firstValidDateInSheet = '';
+    for (let i = dataStartRow; i < rows.length; i++) {
+      const r = rows[i];
+      if (!r || !Array.isArray(r) || r.length === 0) continue;
+      const parsedD = excelDateToISO(r[0], '');
+      if (parsedD) {
+        if (!firstValidDateInSheet) firstValidDateInSheet = parsedD;
+        const ym = parsedD.slice(0, 7);
+        monthCounts.set(ym, (monthCounts.get(ym) || 0) + 1);
+      }
+    }
+
+    // Mes dominante de la hoja por cantidad de registros; si no hay fechas, usar encabezado A1 + año actual
+    let sheetYearMonth = '';
+    let maxMonthCount = -1;
+    for (const [ym, cnt] of monthCounts.entries()) {
+      if (cnt > maxMonthCount) {
+        maxMonthCount = cnt;
+        sheetYearMonth = ym;
+      }
+    }
+    if (!sheetYearMonth) {
+      const headerA1 = String(rows[0]?.[0] ?? '').trim().toUpperCase();
+      const matchedMonthNum = Object.entries(SPANISH_MONTHS).find(([name]) =>
+        headerA1.includes(name)
+      )?.[1];
+      const yearPart = fallbackToday.slice(0, 4);
+      sheetYearMonth = matchedMonthNum
+        ? `${yearPart}-${matchedMonthNum}`
+        : fallbackToday.slice(0, 7);
+    }
+    const sheetMonthKey = sheetYearMonth.replace('-', ''); // ej. "202611" o "202612"
+
+    let lastDate = firstValidDateInSheet || `${sheetYearMonth}-01`;
     let lastClient = 'CLIENTE EN RUTA';
     let zoneRowsCount = 0;
     let zoneUnitsCount = 0;
     let zoneTotalCOP = 0;
+    let zoneMinDate = '';
+    let zoneMaxDate = '';
 
-    for (let i = 2; i < rows.length; i++) {
+    for (let i = dataStartRow; i < rows.length; i++) {
       const r = rows[i];
       if (!r || !Array.isArray(r) || r.length === 0) continue;
 
@@ -242,7 +366,10 @@ export function parseReturnsExcelWorkbook(
       }
 
       if (rawDateCell !== '' && rawDateCell !== null && rawDateCell !== undefined) {
-        lastDate = excelDateToISO(rawDateCell, lastDate);
+        const parsedRowDate = excelDateToISO(rawDateCell, '');
+        if (parsedRowDate) {
+          lastDate = parsedRowDate;
+        }
       }
 
       if (rawClient && !/^CLIENTE$/i.test(rawClient)) {
@@ -321,8 +448,9 @@ export function parseReturnsExcelWorkbook(
       const causeMeta =
         CAUSE_METADATA.find((c) => c.key === dominantKey) || CAUSE_METADATA[1];
 
-      // ID determinístico por zona y fila para permitir actualizaciones (UPSERT) sin duplicar
-      const deterministicId = `xl-${zoneInfo.zoneId}-r${i}`;
+      // ID determinístico aislado por ZONA + MES (YYYYMM) + FILA para que subir un nuevo mes (ej. Diciembre)
+      // NUNCA sobrescriba filas de meses anteriores (ej. Noviembre u Octubre)
+      const deterministicId = `xl-${zoneInfo.zoneId}-${sheetMonthKey}-r${i}`;
 
       const item: ReturnLineItem = {
         id: deterministicId,
@@ -350,6 +478,11 @@ export function parseReturnsExcelWorkbook(
       const computed = computeReturnRow(item);
       items.push(item);
 
+      if (!zoneMinDate || lastDate < zoneMinDate) zoneMinDate = lastDate;
+      if (!zoneMaxDate || lastDate > zoneMaxDate) zoneMaxDate = lastDate;
+      if (!globalMinDate || lastDate < globalMinDate) globalMinDate = lastDate;
+      if (!globalMaxDate || lastDate > globalMaxDate) globalMaxDate = lastDate;
+
       zoneRowsCount += 1;
       zoneUnitsCount += qtyToReceive;
       zoneTotalCOP += computed.totalValueCOP;
@@ -361,6 +494,12 @@ export function parseReturnsExcelWorkbook(
     }
 
     if (zoneRowsCount > 0) {
+      monthsSet.add(sheetYearMonth);
+      sheetScopes.push({
+        zoneId: zoneInfo.zoneId,
+        monthKey: sheetMonthKey,
+        yearMonth: sheetYearMonth,
+      });
       zonesDetected.push({
         zoneId: zoneInfo.zoneId,
         zoneName: zoneInfo.zoneName,
@@ -368,6 +507,9 @@ export function parseReturnsExcelWorkbook(
         rowsCount: zoneRowsCount,
         unitsCount: zoneUnitsCount,
         totalCOP: zoneTotalCOP,
+        minDate: zoneMinDate,
+        maxDate: zoneMaxDate,
+        yearMonth: sheetYearMonth,
       });
     }
   }
@@ -379,6 +521,10 @@ export function parseReturnsExcelWorkbook(
     totalCOP,
     qualityCOP,
     commercialCOP,
+    minDate: globalMinDate,
+    maxDate: globalMaxDate,
+    monthsDetected: Array.from(monthsSet).sort(),
+    sheetScopes,
     zonesDetected,
     items,
   };

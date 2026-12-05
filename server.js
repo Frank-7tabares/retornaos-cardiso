@@ -337,7 +337,7 @@ app.post('/api/mysql/returns/bulk', async (req, res) => {
     return res.status(500).json({ ok: false, error: 'Sin conexión a base de datos' });
   }
   try {
-    const { items, clearDemo = true, replaceAll = false } = req.body || {};
+    const { items, sheetScopes = [], clearDemo = true, replaceAll = false } = req.body || {};
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ ok: false, error: 'No se recibieron filas válidas del Excel' });
     }
@@ -347,7 +347,8 @@ app.post('/api/mysql/returns/bulk', async (req, res) => {
       if (replaceAll) {
         await conn.query('DELETE FROM devoluciones_detalle');
       } else if (clearDemo) {
-        await conn.query("DELETE FROM devoluciones_detalle WHERE id LIKE 'ret-%'");
+        // Solo elimina filas demo iniciales (ret-001..ret-020), nunca registros manuales con timestamp (ret-17...)
+        await conn.query("DELETE FROM devoluciones_detalle WHERE id LIKE 'ret-%' AND CHAR_LENGTH(id) <= 8");
       }
 
       const chunkSize = 100;
@@ -445,6 +446,52 @@ app.post('/api/mysql/returns/bulk', async (req, res) => {
             diagnostico_tecnico = VALUES(diagnostico_tecnico)
         `;
         await conn.query(sql, values);
+      }
+
+      // Limpieza inteligente por (Zona, Mes) en Modo Acumulado:
+      // 1) Elimina filas obsoletas del MISMO mes que fueron borradas en el Excel actualizado
+      // 2) Migra/elimina filas antiguas sin mes en el ID (xl-Z08-r2) SOLO de este mismo mes para evitar duplicados
+      // 3) NUNCA toca ni sobrescribe otros meses (ej. subir Diciembre deja Noviembre y Octubre 100% intactos)
+      if (!replaceAll) {
+        const effectiveScopes =
+          Array.isArray(sheetScopes) && sheetScopes.length > 0
+            ? sheetScopes
+            : (() => {
+                const derived = new Map();
+                for (const it of items) {
+                  const m = String(it.id || '').match(/^xl-(.+)-(\d{6})-r\d+$/);
+                  if (m) {
+                    const zId = m[1];
+                    const mk = m[2];
+                    const ym = `${mk.slice(0, 4)}-${mk.slice(4, 6)}`;
+                    derived.set(`${zId}::${mk}`, { zoneId: zId, monthKey: mk, yearMonth: ym });
+                  }
+                }
+                return Array.from(derived.values());
+              })();
+
+        for (const scope of effectiveScopes) {
+          const { zoneId, monthKey, yearMonth } = scope || {};
+          if (!zoneId || !monthKey || !yearMonth) continue;
+          const prefixNew = `xl-${zoneId}-${monthKey}-r`;
+          const prefixLegacy = `xl-${zoneId}-r`;
+          const newIds = items
+            .filter((it) => it.zoneId === zoneId && String(it.id || '').startsWith(prefixNew))
+            .map((it) => it.id);
+          if (newIds.length === 0) continue;
+
+          const notInPlaceholders = newIds.map(() => '?').join(', ');
+          await conn.query(
+            `DELETE FROM devoluciones_detalle
+             WHERE zona_id = ?
+               AND (
+                 id LIKE ?
+                 OR (id LIKE ? AND DATE_FORMAT(fecha_recepcion, '%Y-%m') = ?)
+               )
+               AND id NOT IN (${notInPlaceholders})`,
+            [zoneId, `${prefixNew}%`, `${prefixLegacy}%`, yearMonth, ...newIds]
+          );
+        }
       }
 
       conn.release();
